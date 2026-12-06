@@ -15,6 +15,7 @@
  */
 
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -232,53 +233,105 @@ function getField(obj, pathStr) {
   return cur;
 }
 
-// Read a response body as text, giving up past `limit` bytes.
-async function readCapped(res, limit) {
-  if (!res.body) return '';
-  const reader = res.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > limit) {
-      reader.cancel().catch(() => {});
-      throw new Error(`response larger than ${Math.round(limit / 1024)} KB`);
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString('utf8');
+// Health checks use node:http/https rather than fetch: on Node 18, fetch's
+// body handling can crash the process when a response is dropped mid-download
+// ("Invalid state: Controller is already closed", thrown inside undici where
+// nothing can catch it). With http we can read just the status line and
+// headers, then destroy the response without touching the body. agent:false
+// gives each check its own connection, so a destroyed one is never reused.
+
+// GET `url`, following up to 5 redirects. Resolves with the final response,
+// body unread. `live` tracks the in-flight req/res so the caller can destroy
+// them on timeout or when done.
+function hcGet(url, live, redirectsLeft = 5) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const mod = u.protocol === 'https:' ? https : u.protocol === 'http:' ? http : null;
+    if (!mod) return reject(new Error('redirected to an unsupported URL'));
+
+    const req = mod.get(u, {
+      agent: false,
+      headers: { accept: 'application/json, */*;q=0.5', 'user-agent': 'isthe-healthcheck' },
+    }, (res) => {
+      res.on('error', () => {});  // destroy() below may surface an error; ignore it
+      live.res = res;
+      const loc = res.headers.location;
+      if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
+        res.destroy();
+        if (redirectsLeft === 0) return reject(new Error('too many redirects'));
+        let next;
+        try { next = new URL(loc, u).href; } catch (_) { return reject(new Error('bad redirect')); }
+        return resolve(hcGet(next, live, redirectsLeft - 1));
+      }
+      resolve(res);
+    });
+    req.on('error', reject);
+    live.req = req;
+  });
+}
+
+// Collect a response body as text, rejecting past `limit` bytes.
+function hcReadText(res, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    res.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error(`response larger than ${Math.round(limit / 1024)} KB`));  // before destroy(),
+        res.destroy();                                                           // which fires 'aborted'
+      } else {
+        chunks.push(chunk);
+      }
+    });
+    res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    res.on('aborted', () => reject(new Error('connection closed mid-response')));
+    res.on('error', reject);
+  });
 }
 
 // Run one check. Never throws: returns { ok, status, detail, sample? }, where
 // `sample` (the start of the body) helps the admin UI debug a JSON mismatch.
 async function runHealthcheck(hc) {
-  let res;
+  const live = { req: null, res: null };
+  const kill = () => {
+    if (live.res) live.res.destroy();
+    if (live.req) live.req.destroy();
+  };
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => { reject(new Error('timed out')); kill(); }, HC_TIMEOUT_MS);
+  });
   try {
-    res = await fetch(hc.url, {
-      signal: AbortSignal.timeout(HC_TIMEOUT_MS),
-      headers: { accept: 'application/json, */*;q=0.5' },
-    });
+    return await Promise.race([checkOnce(hc, live), timeout]);
   } catch (err) {
-    const why = err.name === 'TimeoutError' ? 'timed out'
-      : (err.cause && (err.cause.code || err.cause.message)) || err.message;
-    return { ok: false, status: null, detail: why };
+    return { ok: false, status: null, detail: err.code || err.message };
+  } finally {
+    clearTimeout(timer);
+    kill();  // close the connection; with no JSON match the body is never read
+  }
+}
+
+async function checkOnce(hc, live) {
+  const res = await hcGet(hc.url, live);
+  const status = res.statusCode;
+
+  // Status-only check: decided by the status line; the body is never read.
+  if (status !== 200 || !hc.match) {
+    return { ok: status === 200, status, detail: 'HTTP ' + status };
   }
 
-  if (res.status !== 200 || !hc.match) {
-    if (res.body) res.body.cancel().catch(() => {});
-    return { ok: res.status === 200, status: res.status, detail: 'HTTP ' + res.status };
+  // JSON match: only read the body if the server says it is JSON.
+  const type = String(res.headers['content-type'] || '').split(';')[0].trim();
+  if (!/json/i.test(type)) {
+    return { ok: false, status, detail: `not JSON (content-type: ${type || 'none'})` };
   }
-
-  let text;
-  try { text = await readCapped(res, HC_MAX_BODY); }
-  catch (err) { return { ok: false, status: 200, detail: err.message }; }
+  const text = await hcReadText(res, HC_MAX_BODY);
   const sample = text.slice(0, 500);
 
   let json;
   try { json = JSON.parse(text); }
-  catch (_) { return { ok: false, status: 200, detail: 'response is not JSON', sample }; }
+  catch (_) { return { ok: false, status: 200, detail: 'response is not valid JSON', sample }; }
 
   const { field, equals } = hc.match;
   const value = getField(json, field);
