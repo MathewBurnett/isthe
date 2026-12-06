@@ -163,7 +163,8 @@
     async function render() {
       const list = $('list');
       let items = [];
-      try { items = await (await fetch('/api/items')).json(); }
+      // Authed fetch: the admin view of an item includes its health-check config.
+      try { items = await api('GET', '/api/items'); }
       catch (e) { list.innerHTML = '<p class="hint">Could not load items.</p>'; return; }
 
       if (!items.length) {
@@ -181,13 +182,17 @@
         info.innerHTML = '<div class="label"></div><div class="slug">Is the … · <code></code></div>';
         info.querySelector('.label').textContent = it.label;
         info.querySelector('code').textContent = '/' + it.slug;
+        const auto = it.healthcheck && it.healthcheck.enabled;
+        if (auto) info.querySelector('.label').append(' ', autoTag());
 
         const pill = document.createElement('button');
         pill.className = 'pill';
         pill.style.background = opt.bg;
         pill.style.color = contrastText(opt.bg);
         pill.textContent = opt.word;
-        pill.title = 'Click to toggle';
+        pill.title = auto
+          ? 'Click to toggle — the health check will set it again at its next check'
+          : 'Click to toggle';
         pill.onclick = async () => {
           try { await api('POST', '/api/items/' + it.slug + '/toggle'); render(); }
           catch (e) { toast(e.message); }
@@ -244,13 +249,19 @@
       }
     }
 
+    // Only one item is expanded at a time; remember which across re-renders.
+    let whOpen = null;
+
     async function renderWebhooks() {
       const listEl = $('wh-list');
-      let token = '', items = [];
+      let token = '', items = [], statuses = {};
       try {
-        token = (await api('GET', '/api/token')).token;
-        items = await (await fetch('/api/items')).json();
-      } catch (e) { listEl.innerHTML = '<p class="hint">Could not load token.</p>'; return; }
+        [token, items, statuses] = await Promise.all([
+          api('GET', '/api/token').then((d) => d.token),
+          api('GET', '/api/items'),
+          api('GET', '/api/healthchecks'),
+        ]);
+      } catch (e) { listEl.innerHTML = '<p class="hint">Could not load automation details.</p>'; return; }
 
       $('wh-token').textContent = token;
       $('wh-token-copy').onclick = () => copyText(token);
@@ -260,33 +271,194 @@
         return;
       }
       listEl.innerHTML = '';
-      for (const it of items) {
-        const block = document.createElement('div');
-        block.className = 'wh-item';
-        const h = document.createElement('div');
-        h.className = 'wh-label';
-        h.textContent = it.label;
-        block.appendChild(h);
+      for (const it of items) listEl.appendChild(webhookItem(it, token, statuses[it.slug]));
+    }
 
-        it.options.forEach((opt, i) => {
-          const url = location.origin + '/api/items/' + it.slug +
-                      '/state?token=' + encodeURIComponent(token) + '&active=' + i;
-          const row = document.createElement('div');
-          row.className = 'wh-url';
-          const tag = document.createElement('span');
-          tag.className = 'wh-set';
-          tag.textContent = 'set to ' + (opt.word || '—');
-          const code = document.createElement('code');
-          code.textContent = url;
-          const copy = document.createElement('button');
-          copy.className = 'btn ghost';
-          copy.textContent = 'Copy';
-          copy.onclick = () => copyText(url);
-          row.append(tag, code, copy);
-          block.appendChild(row);
-        });
-        listEl.appendChild(block);
+    function webhookItem(it, token, status) {
+      const block = document.createElement('details');
+      block.className = 'wh-item';
+      const sum = document.createElement('summary');
+      sum.className = 'wh-label';
+      sum.textContent = it.label;
+      if (it.healthcheck && it.healthcheck.enabled) sum.append(' ', autoTag());
+      block.appendChild(sum);
+
+      it.options.forEach((opt, i) => {
+        const url = location.origin + '/api/items/' + it.slug +
+                    '/state?token=' + encodeURIComponent(token) + '&active=' + i;
+        const row = document.createElement('div');
+        row.className = 'wh-url';
+        const tag = document.createElement('span');
+        tag.className = 'wh-set';
+        tag.textContent = 'set to ' + (opt.word || '—');
+        const code = document.createElement('code');
+        code.textContent = url;
+        const copy = document.createElement('button');
+        copy.className = 'btn ghost';
+        copy.textContent = 'Copy';
+        copy.onclick = () => copyText(url);
+        row.append(tag, code, copy);
+        block.appendChild(row);
+      });
+
+      const hc = healthcheckForm(it, status);
+      block.appendChild(hc.el);
+
+      block.open = it.slug === whOpen;
+      block.addEventListener('toggle', () => {
+        if (!block.open) { if (whOpen === it.slug) whOpen = null; return; }
+        whOpen = it.slug;
+        for (const other of document.querySelectorAll('#wh-list > details[open]')) {
+          if (other !== block) other.open = false;
+        }
+        // Status may be stale since the panel was built; refresh on expand.
+        api('GET', '/api/healthchecks').then((s) => hc.setStatus(s[it.slug])).catch(() => {});
+      });
+      return block;
+    }
+
+    // Small "auto" tag: this item's state is driven by a URL health check.
+    function autoTag() {
+      const t = document.createElement('span');
+      t.className = 'tag';
+      t.textContent = 'auto';
+      t.title = 'Set by a URL health check';
+      return t;
+    }
+
+    function ago(ts) {
+      const s = Math.round((Date.now() - ts) / 1000);
+      if (s < 5) return 'just now';
+      if (s < 60) return s + 's ago';
+      if (s < 3600) return Math.round(s / 60) + 'm ago';
+      return Math.round(s / 3600) + 'h ago';
+    }
+
+    // The per-item health-check block. Least shown: just the switch until it's
+    // on; interval, retries and the JSON match sit behind "Advanced".
+    function healthcheckForm(it, status) {
+      const saved = it.healthcheck ||
+        { enabled: false, url: '', okState: 0, intervalSec: 60, retries: 2, match: null };
+      const el = document.createElement('div');
+      el.className = 'hc';
+      el.innerHTML = `
+        <label class="hc-switch"><input type="checkbox" class="hc-on"> URL health check</label>
+        <div class="hc-body" hidden>
+          <div class="field">
+            <input type="text" class="hc-url" placeholder="https://example.lan/status"
+                   spellcheck="false" autocomplete="off" aria-label="URL to check">
+          </div>
+          <div class="hc-map">
+            <span>Returns 200<span class="hc-and"></span> →</span>
+            <select class="hc-ok" aria-label="State when the check passes"></select>
+            <span class="hint hc-else"></span>
+          </div>
+          <details class="hc-adv">
+            <summary>Advanced<span class="hc-adv-sum"></span></summary>
+            <div class="opt-row">
+              <div class="field"><label>JSON field</label>
+                <input type="text" class="hc-field" placeholder="door.state" spellcheck="false"></div>
+              <div class="field"><label>equals</label>
+                <input type="text" class="hc-equals" placeholder="open" spellcheck="false"></div>
+            </div>
+            <div class="opt-row">
+              <div class="field"><label>Check every (seconds)</label>
+                <input type="number" class="hc-interval" min="10" max="86400"></div>
+              <div class="field"><label>Misses before switching</label>
+                <input type="number" class="hc-retries" min="1" max="10"></div>
+            </div>
+          </details>
+          <div class="row">
+            <button class="btn primary hc-save" type="button">Save</button>
+            <button class="btn ghost hc-test" type="button">Test</button>
+            <span class="hint hc-status"></span>
+          </div>
+          <pre class="hc-sample" hidden></pre>
+        </div>`;
+      const q = (c) => el.querySelector('.' + c);
+      const word = (i) => it.options[i].word || '—';
+
+      it.options.forEach((opt, i) => {
+        const o = document.createElement('option');
+        o.value = String(i);
+        o.textContent = opt.word || '—';
+        q('hc-ok').appendChild(o);
+      });
+      q('hc-on').checked = saved.enabled;
+      q('hc-body').hidden = !saved.enabled;
+      q('hc-url').value = saved.url;
+      q('hc-ok').value = String(saved.okState);
+      q('hc-interval').value = saved.intervalSec;
+      q('hc-retries').value = saved.retries;
+      q('hc-field').value = saved.match ? saved.match.field : '';
+      q('hc-equals').value = saved.match ? saved.match.equals : '';
+
+      // Keep the one-line summary in step with the (possibly collapsed) fields.
+      function describe() {
+        const field = q('hc-field').value.trim();
+        const rule = field ? field + ' = ' + q('hc-equals').value.trim() : '';
+        q('hc-and').textContent = rule ? ' and ' + rule : '';
+        q('hc-adv-sum').textContent = rule ? ' · ' + rule : '';
+        const n = Number(q('hc-retries').value) || 2;
+        q('hc-else').textContent = 'otherwise → ' + word(1 - Number(q('hc-ok').value)) +
+          ' after ' + n + (n === 1 ? ' miss' : ' misses');
       }
+      el.addEventListener('input', describe);
+      describe();
+
+      function setStatus(st) {
+        const line = q('hc-status');
+        if (!saved.enabled) { line.textContent = 'Not running — Save to start.'; return; }
+        if (!st || !st.checkedAt) { line.textContent = 'Waiting for first check…'; return; }
+        line.textContent = (st.ok ? '✓ ' : '✗ ') + st.detail +
+          (!st.ok && st.fails < saved.retries ? ' · miss ' + st.fails + ' of ' + saved.retries : '') +
+          ' · ' + ago(st.checkedAt);
+      }
+      setStatus(status);
+
+      const read = () => ({
+        enabled: true,
+        url: q('hc-url').value.trim(),
+        okState: Number(q('hc-ok').value),
+        intervalSec: q('hc-interval').value,
+        retries: q('hc-retries').value,
+        match: { field: q('hc-field').value, equals: q('hc-equals').value },
+      });
+      const path = '/api/items/' + it.slug + '/healthcheck';
+
+      q('hc-on').onchange = async () => {
+        const on = q('hc-on').checked;
+        q('hc-body').hidden = !on;
+        if (on) { q('hc-url').focus(); return; }
+        if (!saved.enabled) return;            // was never running: just hide
+        try {
+          await api('PUT', path, { ...saved, enabled: false });
+          toast('Health check off');
+          render(); renderWebhooks();
+        } catch (e) { q('hc-on').checked = true; q('hc-body').hidden = false; toast(e.message); }
+      };
+
+      q('hc-save').onclick = async () => {
+        try {
+          await api('PUT', path, read());
+          toast('Health check saved');
+          render(); renderWebhooks();
+        } catch (e) { toast(e.message); }
+      };
+
+      q('hc-test').onclick = async () => {
+        const line = q('hc-status'), sample = q('hc-sample');
+        line.textContent = 'Testing…';
+        sample.hidden = true;
+        try {
+          const r = await api('POST', path + '/test', read());
+          line.textContent = 'Test: ' + (r.ok ? '✓ ' : '✗ ') + r.detail + ' → would set ' + word(r.wouldSet);
+          // On a mismatch, show what came back so the field path can be fixed.
+          if (r.sample) { sample.textContent = r.sample; sample.hidden = false; }
+        } catch (e) { line.textContent = 'Test failed: ' + e.message; }
+      };
+
+      return { el, setStatus };
     }
 
     // ---- Form ----
