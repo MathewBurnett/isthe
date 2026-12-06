@@ -107,6 +107,7 @@
       + ' stroke="currentColor" stroke-width="1.7" stroke-linecap="round"'
       + ' stroke-linejoin="round">' + inner + '</svg>';
     const EYE = icon('<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle>');
+    const GRIP = icon('<line x1="5" y1="7" x2="19" y2="7"></line><line x1="5" y1="12" x2="19" y2="12"></line><line x1="5" y1="17" x2="19" y2="17"></line>');
     const EYE_OFF = icon('<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line>');
 
     function toast(msg) {
@@ -176,6 +177,7 @@
         const opt = it.options[it.active] || it.options[0];
         const el = document.createElement('div');
         el.className = it.hidden ? 'item is-hidden' : 'item';
+        el.dataset.slug = it.slug;
 
         const info = document.createElement('div');
         info.className = 'info';
@@ -228,9 +230,90 @@
         };
         actions.append(vis, edit, del);
 
-        el.append(info, pill, actions);
+        el.append(dragHandle(el, it.label), info, pill, actions);
         list.appendChild(el);
       }
+    }
+
+    // ---- Reordering: drag the ≡ handle (mouse or touch), or focus it and
+    // use ↑/↓. The DOM is the source of truth while moving; the new order is
+    // saved on drop. Pointer events rather than HTML5 drag-and-drop, which
+    // doesn't work on touch screens.
+    const currentOrder = () => [...$('list').children].map((n) => n.dataset.slug);
+    const midY = (n) => { const r = n.getBoundingClientRect(); return r.top + r.height / 2; };
+
+    async function saveOrder(before) {
+      const slugs = currentOrder();
+      if (slugs.join() === before.join()) return;
+      try {
+        await api('PUT', '/api/order', { slugs });
+        if (!$('webhooks').hidden) renderWebhooks();   // keep that list in step
+      } catch (e) { toast(e.message); render(); }      // refused: show the server's order
+    }
+
+    function dragHandle(el, label) {
+      const h = document.createElement('button');
+      h.type = 'button';
+      h.className = 'icon-btn grip';
+      h.innerHTML = GRIP;
+      h.title = 'Drag to reorder';
+      h.setAttribute('aria-label', 'Reorder ' + label + ' (drag, or arrow keys)');
+
+      // Drag state. Move/release listen on window, not the handle: moving the
+      // held item in the DOM drops pointer capture, so a release could miss h.
+      let before = null, grab = 0, startTop = 0, startOffset = 0;
+      const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+      const move = (e) => {
+        const list = el.parentNode;
+        const r = list.getBoundingClientRect();
+        // The pointer (kept within the list) decides the slot: swap past every
+        // neighbour whose midpoint it has crossed.
+        const y = clamp(e.clientY, r.top, r.bottom);
+        let n;
+        while ((n = el.previousElementSibling) && y < midY(n)) list.insertBefore(el, n);
+        while ((n = el.nextElementSibling) && y > midY(n)) list.insertBefore(n, el);
+        // Draw the item under the pointer, but never outside the list.
+        const top = clamp(e.clientY - grab, r.top, r.bottom - el.offsetHeight);
+        const naturalTop = startTop + (el.offsetTop - startOffset);
+        el.style.transform = 'translateY(' + (top - naturalTop) + 'px)';
+      };
+
+      const drop = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', drop);
+        window.removeEventListener('pointercancel', drop);
+        el.classList.remove('dragging');
+        el.style.transform = '';
+        const b = before;
+        before = null;
+        saveOrder(b);
+      };
+
+      h.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || before) return;
+        e.preventDefault();
+        before = currentOrder();
+        const rect = el.getBoundingClientRect();
+        grab = e.clientY - rect.top;           // where on the item it's held
+        startTop = rect.top;                   // viewport top at pick-up...
+        startOffset = el.offsetTop;            // ...and layout position then
+        el.classList.add('dragging');
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', drop);
+        window.addEventListener('pointercancel', drop);
+      });
+
+      h.addEventListener('keydown', (e) => {
+        const b = currentOrder(), list = el.parentNode;
+        if (e.key === 'ArrowUp' && el.previousElementSibling) list.insertBefore(el, el.previousElementSibling);
+        else if (e.key === 'ArrowDown' && el.nextElementSibling) list.insertBefore(el.nextElementSibling, el);
+        else return;
+        e.preventDefault();
+        h.focus();   // moving the node can drop focus
+        saveOrder(b);
+      });
+      return h;
     }
 
     // ---- Automation URLs ----

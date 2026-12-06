@@ -109,6 +109,8 @@ Prefer Docker (above). If you'd rather run directly on the host:
   its current state.
 - **Item page** (`/<slug>`) is server-rendered so the colour fills the screen with
   no white flash. Slugs are `[a-z0-9]` only, derived from the label unless overridden.
+- **Order** is the order of `items.json`, used everywhere. Drag an item's ≡
+  handle in the admin (or focus it and press ↑/↓) to change it.
 - **Admin** (`/admin`) is a static page gated by the admin password. The password
   is sent as an `x-admin-token` header and held in `sessionStorage` for the tab.
   All write endpoints (`POST`/`PUT`/`DELETE`/toggle) require it; reads are public.
@@ -146,6 +148,7 @@ An item may also carry an optional `healthcheck` block (see
 | `PUT /api/items/:slug`                 | password | Update an item                   |
 | `POST /api/items/:slug/toggle`         | password | Flip its state                   |
 | `DELETE /api/items/:slug`              | password | Delete an item                   |
+| `PUT /api/order`                       | password | Reorder items (`{ "slugs": [...] }`) |
 | `GET /api/token`                       | password | Read the automation token        |
 | `GET /api/items/:slug/state?active=0\|1` | token  | Set its state (idempotent)       |
 | `PUT /api/items/:slug/healthcheck`     | password | Save its URL health check        |

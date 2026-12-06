@@ -590,6 +590,21 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, isAuthed(req) ? items : items.map(publicItem));
     }
 
+    // Reorder items (admin drag-and-drop). Body: { slugs: [...] } listing every
+    // current slug exactly once, in the new order. Anything else is a 409: the
+    // list changed under the admin (an add/delete in another tab), so reload.
+    if (pathname === '/api/order' && method === 'PUT') {
+      if (!isAuthed(req)) return sendJson(res, 401, { error: 'unauthorized' });
+      const { slugs } = await readBody(req);
+      const items = loadItems();
+      const bySlug = new Map(items.map((it) => [it.slug, it]));
+      const valid = Array.isArray(slugs) && slugs.length === items.length &&
+        new Set(slugs).size === slugs.length && slugs.every((s) => bySlug.has(s));
+      if (!valid) return sendJson(res, 409, { error: 'items changed — reload and try again' });
+      saveItems(slugs.map((s) => bySlug.get(s)));
+      return sendJson(res, 200, { ok: true });
+    }
+
     // Runtime status of every health check (last result, consecutive misses).
     if (pathname === '/api/healthchecks' && method === 'GET') {
       if (!isAuthed(req)) return sendJson(res, 401, { error: 'unauthorized' });
