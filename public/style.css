@@ -202,6 +202,16 @@ a { color: var(--accent); }
   border-radius: 999px; padding: .1rem .5rem; margin-left: .5rem; vertical-align: middle;
 }
 
+/* Drag handle for reordering. touch-action:none stops a touch drag scrolling. */
+.icon-btn.grip { cursor: grab; touch-action: none; border-radius: 8px; padding: .4rem .25rem; margin-left: -.35rem; }
+.icon-btn.grip:hover, .icon-btn.grip:focus-visible { color: var(--text); }
+.item.dragging {
+  position: relative; z-index: 2; border-color: var(--accent);
+  opacity: 1;  /* a dimmed (hidden) item would let what's beneath show through */
+  box-shadow: 0 12px 28px rgba(0, 0, 0, .45);
+}
+.item.dragging, .item.dragging .grip { cursor: grabbing; }
+
 /* Per-item show/hide toggle — echoes the topbar icon button. */
 .icon-btn.vis { border-radius: 10px; padding: .5rem; }
 .icon-btn.vis:hover, .icon-btn.vis:focus-visible { color: var(--text); }
