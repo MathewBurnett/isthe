@@ -145,6 +145,216 @@ function findItem(items, slug) {
   return items.find((it) => it.slug === slug);
 }
 
+// What unauthenticated callers may see of an item. The health-check config is
+// admin-only: its URL can carry credentials for whatever is being monitored.
+function publicItem(item) {
+  const { healthcheck, ...rest } = item;
+  return rest;
+}
+
+// ---------------------------------------------------------------------------
+// URL health checks
+//
+// An item can opt in to being driven by a URL: the server polls it, and a 200
+// (optionally with a JSON field matching a value) sets the item to its "ok"
+// option; anything else, after `retries` consecutive misses, sets the other
+// option. The check is authoritative: every check re-asserts its result, so a
+// manual toggle or webhook only lasts until the next check.
+//
+// Config lives on the item (persisted); per-check runtime status lives in
+// memory only, so polling never rewrites the data file unless state changes.
+// ---------------------------------------------------------------------------
+
+const HC_TICK_MS = 5000;         // how often the scheduler looks for due checks
+const HC_TIMEOUT_MS = 10000;     // per-request timeout
+const HC_MAX_BODY = 256 * 1024;  // bytes of response read for JSON matching
+const HC_INTERVAL = { min: 10, max: 86400, def: 60 };  // seconds between checks
+const HC_RETRIES = { min: 1, max: 10, def: 2 };        // misses before flipping
+
+// Validate + normalise a health-check config. Returns [config, error].
+function normalizeHealthcheck(input) {
+  if (!input || typeof input !== 'object') return [null, 'invalid body'];
+
+  const enabled = input.enabled === true;
+
+  const url = String(input.url || '').trim();
+  if (url) {
+    let parsed;
+    try { parsed = new URL(url); } catch (_) { return [null, 'URL is not valid']; }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return [null, 'URL must start with http:// or https://'];
+    }
+  } else if (enabled) {
+    return [null, 'URL is required'];
+  }
+
+  const okState = parseActive(input.okState);
+  if (okState === null) return [null, 'okState must be 0 or 1'];
+
+  const intervalSec = boundedInt(input.intervalSec, HC_INTERVAL);
+  if (intervalSec === null) {
+    return [null, `interval must be ${HC_INTERVAL.min}–${HC_INTERVAL.max} seconds`];
+  }
+  const retries = boundedInt(input.retries, HC_RETRIES);
+  if (retries === null) return [null, `retries must be ${HC_RETRIES.min}–${HC_RETRIES.max}`];
+
+  // Optional JSON field match. An empty field means "no match, 200 is enough".
+  let match = null;
+  const m = input.match;
+  const field = String((m && m.field) || '').trim();
+  if (field) {
+    if (field.length > 200 || field.split('.').some((seg) => !seg)) {
+      return [null, 'JSON field must be a dotted path like status or door.state'];
+    }
+    const equals = String((m && m.equals) ?? '').trim();
+    if (equals.length > 500) return [null, 'match value is too long'];
+    match = { field, equals };
+  }
+
+  return [{ enabled, url, okState, intervalSec, retries, match }, null];
+}
+
+// Integer within {min, max}; missing/blank -> def; anything else -> null.
+function boundedInt(value, { min, max, def }) {
+  if (value === undefined || value === null || value === '') return def;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= min && n <= max ? n : null;
+}
+
+// Walk a dotted path ("door.state", "sensors.0.open") through parsed JSON.
+// Own properties only, so paths can't reach into prototypes.
+function getField(obj, pathStr) {
+  let cur = obj;
+  for (const seg of pathStr.split('.')) {
+    if (cur === null || typeof cur !== 'object' || !Object.hasOwn(cur, seg)) return undefined;
+    cur = cur[seg];
+  }
+  return cur;
+}
+
+// Read a response body as text, giving up past `limit` bytes.
+async function readCapped(res, limit) {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      reader.cancel().catch(() => {});
+      throw new Error(`response larger than ${Math.round(limit / 1024)} KB`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+// Run one check. Never throws: returns { ok, status, detail, sample? }, where
+// `sample` (the start of the body) helps the admin UI debug a JSON mismatch.
+async function runHealthcheck(hc) {
+  let res;
+  try {
+    res = await fetch(hc.url, {
+      signal: AbortSignal.timeout(HC_TIMEOUT_MS),
+      headers: { accept: 'application/json, */*;q=0.5' },
+    });
+  } catch (err) {
+    const why = err.name === 'TimeoutError' ? 'timed out'
+      : (err.cause && (err.cause.code || err.cause.message)) || err.message;
+    return { ok: false, status: null, detail: why };
+  }
+
+  if (res.status !== 200 || !hc.match) {
+    if (res.body) res.body.cancel().catch(() => {});
+    return { ok: res.status === 200, status: res.status, detail: 'HTTP ' + res.status };
+  }
+
+  let text;
+  try { text = await readCapped(res, HC_MAX_BODY); }
+  catch (err) { return { ok: false, status: 200, detail: err.message }; }
+  const sample = text.slice(0, 500);
+
+  let json;
+  try { json = JSON.parse(text); }
+  catch (_) { return { ok: false, status: 200, detail: 'response is not JSON', sample }; }
+
+  const { field, equals } = hc.match;
+  const value = getField(json, field);
+  if (value === undefined) return { ok: false, status: 200, detail: `${field} not found`, sample };
+  // Compare as text so "true"/"1" in the form match JSON true/1.
+  const actual = value !== null && typeof value === 'object' ? JSON.stringify(value) : String(value);
+  return actual === equals
+    ? { ok: true, status: 200, detail: `${field} = ${actual}` }
+    : { ok: false, status: 200, detail: `${field} is ${JSON.stringify(value)}, not ${JSON.stringify(equals)}`, sample };
+}
+
+// slug -> { checkedAt, ok, detail, fails, nextAt, running }. Replacing an
+// entry (on config change) orphans any in-flight check, whose result is dropped.
+const hcStatus = new Map();
+
+function resetHealthcheck(slug) {
+  hcStatus.set(slug, { checkedAt: null, ok: null, detail: '', fails: 0, nextAt: 0, running: false });
+}
+
+function tickHealthchecks() {
+  let items;
+  // Runs from a timer: a throw here (e.g. an unreadable data file) would crash
+  // the process, so log and try again next tick instead.
+  try { items = loadItems(); } catch (err) { console.error('healthcheck tick', err); return; }
+  const now = Date.now();
+  for (const item of items) {
+    const hc = item.healthcheck;
+    if (!hc || !hc.enabled) continue;
+    if (!hcStatus.has(item.slug)) resetHealthcheck(item.slug);
+    const st = hcStatus.get(item.slug);
+    if (st.running || now < st.nextAt) continue;
+
+    st.running = true;
+    runHealthcheck(hc)
+      .then((result) => applyHealthcheck(item.slug, st, result))
+      .catch((err) => console.error('healthcheck', item.slug, err))
+      .finally(() => {
+        st.running = false;
+        st.nextAt = Date.now() + hc.intervalSec * 1000;
+      });
+  }
+}
+
+function applyHealthcheck(slug, st, result) {
+  if (hcStatus.get(slug) !== st) return;  // config changed mid-flight: stale result
+
+  st.checkedAt = Date.now();
+  st.ok = result.ok;
+  st.detail = result.detail;
+  st.fails = result.ok ? 0 : st.fails + 1;
+
+  // Re-read: the admin may have edited or deleted the item while we waited.
+  const items = loadItems();
+  const item = findItem(items, slug);
+  const hc = item && item.healthcheck;
+  if (!hc || !hc.enabled) return;
+
+  let target = null;
+  if (result.ok) target = hc.okState;
+  else if (st.fails >= hc.retries) target = 1 - hc.okState;
+
+  if (target !== null && item.active !== target) {
+    item.active = target;
+    saveItems(items);
+    console.log(`healthcheck ${slug}: ${result.detail} -> ${item.options[target].word}`);
+  }
+}
+
+function healthcheckStatuses() {
+  const out = {};
+  for (const [slug, st] of hcStatus) {
+    out[slug] = { checkedAt: st.checkedAt, ok: st.ok, detail: st.detail, fails: st.fails };
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // HTTP helpers
 // ---------------------------------------------------------------------------
@@ -323,7 +533,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/items' && method === 'GET') {
-      return sendJson(res, 200, loadItems());
+      const items = loadItems();
+      return sendJson(res, 200, isAuthed(req) ? items : items.map(publicItem));
+    }
+
+    // Runtime status of every health check (last result, consecutive misses).
+    if (pathname === '/api/healthchecks' && method === 'GET') {
+      if (!isAuthed(req)) return sendJson(res, 401, { error: 'unauthorized' });
+      return sendJson(res, 200, healthcheckStatuses());
     }
 
     if (pathname === '/api/items' && method === 'POST') {
@@ -358,7 +575,36 @@ const server = http.createServer(async (req, res) => {
       if (!item) return sendJson(res, 404, { error: 'not found' });
       item.active = active;
       saveItems(items);
-      return sendJson(res, 200, item);
+      return sendJson(res, 200, publicItem(item));
+    }
+
+    // Health-check config for one item (admin only):
+    //   PUT  /api/items/:slug/healthcheck       save it
+    //   POST /api/items/:slug/healthcheck/test  run it once, change nothing
+    const hcMatch = /^\/api\/items\/([a-z0-9]+)\/healthcheck(\/test)?$/.exec(pathname);
+    if (hcMatch) {
+      if (!isAuthed(req)) return sendJson(res, 401, { error: 'unauthorized' });
+      const slug = hcMatch[1];
+      const isTest = Boolean(hcMatch[2]);
+      const items = loadItems();
+      const item = findItem(items, slug);
+      if (!item) return sendJson(res, 404, { error: 'not found' });
+
+      const [hc, error] = normalizeHealthcheck(await readBody(req));
+      if (error) return sendJson(res, 400, { error });
+
+      if (isTest && method === 'POST') {
+        if (!hc.url) return sendJson(res, 400, { error: 'URL is required' });
+        const result = await runHealthcheck(hc);
+        return sendJson(res, 200, { ...result, wouldSet: result.ok ? hc.okState : 1 - hc.okState });
+      }
+      if (!isTest && method === 'PUT') {
+        item.healthcheck = hc;
+        saveItems(items);
+        resetHealthcheck(slug);  // new config: fresh counters, check on next tick
+        return sendJson(res, 200, item);
+      }
+      return sendJson(res, 405, { error: 'method not allowed' });
     }
 
     const apiMatch = /^\/api\/items\/([a-z0-9]+)(\/toggle|\/visibility)?$/.exec(pathname);
@@ -369,7 +615,8 @@ const server = http.createServer(async (req, res) => {
       const item = findItem(items, slug);
 
       if (method === 'GET' && !action) {
-        return item ? sendJson(res, 200, item) : sendJson(res, 404, { error: 'not found' });
+        if (!item) return sendJson(res, 404, { error: 'not found' });
+        return sendJson(res, 200, isAuthed(req) ? item : publicItem(item));
       }
       // Everything below mutates -> requires auth.
       if (!isAuthed(req)) return sendJson(res, 401, { error: 'unauthorized' });
@@ -396,6 +643,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!action && method === 'DELETE') {
         saveItems(items.filter((it) => it.slug !== slug));
+        hcStatus.delete(slug);
         return sendJson(res, 200, { ok: true });
       }
       return sendJson(res, 405, { error: 'method not allowed' });
@@ -437,6 +685,8 @@ function notFoundPage() {
 }
 
 API_TOKEN = loadOrCreateToken();
+setInterval(tickHealthchecks, HC_TICK_MS);
+tickHealthchecks();
 
 server.listen(PORT, HOST, () => {
   console.log(`"Is the ..." running at http://${HOST}:${PORT}  (data: ${DATA_FILE})`);
